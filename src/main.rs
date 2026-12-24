@@ -19,17 +19,20 @@
 //! phone's edge; without it input still crosses (Right Ctrl), just not by pushing back.
 //!
 //! Reading keyboards needs root or the `input` group. Under sudo, gecis opens the devices and then drops back to the
-//! invoking user, so Wayland, Hyprland and adb run as you (start adb first with a plain `adb devices`).
+//! invoking user, so Wayland, Niri/Hyprland and adb run as you (start adb first with a plain `adb devices`).
 
+mod compositor;
 mod hid;
 mod hypr;
 mod input;
 mod membrane;
+mod niri;
 mod overlay;
 mod phone;
 
 use std::ffi::CStr;
 use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc;
@@ -39,7 +42,7 @@ use anyhow::{Context, Result, bail};
 use evdev::{EventType, KeyCode};
 use serde_json::json;
 
-use hypr::{Edge, Hypr, Monitor};
+use compositor::{Compositor, Edge, Monitor};
 use input::{Device, Kind, Touchpad};
 use phone::Phone;
 
@@ -121,6 +124,32 @@ fn drop_privileges() -> Result<()> {
                 .map(|e| e.file_name().to_string_lossy().into_owned())
         })
         .flatten();
+    let niri = unset("NIRI_SOCKET")
+        .then(|| {
+            let prefix = std::env::var("WAYLAND_DISPLAY")
+                .ok()
+                .or_else(|| wayland.clone())
+                .map(|w| format!("niri.{w}."));
+            let mut candidates: Vec<_> = std::fs::read_dir(&runtime)
+                .ok()?
+                .flatten()
+                .filter(|e| {
+                    let n = e.file_name();
+                    let s = n.to_string_lossy();
+                    s.starts_with("niri.") && s.ends_with(".sock")
+                })
+                .filter(|e| UnixStream::connect(e.path()).is_ok())
+                .collect();
+            candidates.sort_by_key(|e| {
+                let matches_wayland = prefix
+                    .as_deref()
+                    .is_some_and(|p| e.file_name().to_string_lossy().starts_with(p));
+                let mtime = e.metadata().and_then(|m| m.modified()).ok();
+                (matches_wayland, mtime)
+            });
+            candidates.pop().map(|e| e.path())
+        })
+        .flatten();
     // SAFETY: still single-threaded
     unsafe {
         std::env::set_var("HOME", &home);
@@ -133,6 +162,9 @@ fn drop_privileges() -> Result<()> {
         }
         if let Some(h) = hyprland {
             std::env::set_var("HYPRLAND_INSTANCE_SIGNATURE", h);
+        }
+        if let Some(n) = niri {
+            std::env::set_var("NIRI_SOCKET", n);
         }
         if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
             bail!("couldn't drop root: {}", std::io::Error::last_os_error());
@@ -155,7 +187,7 @@ type Fingers = Vec<(usize, f64, f64)>;
 
 struct App {
     devices: Vec<Device>,
-    hypr: Hypr,
+    comp: Compositor,
     mon: Monitor,
     mon_checked: Instant,
     edge: Edge, // where the phone is, seen from the screen: the screen's crossing edge (the phone's is the opposite)
@@ -214,8 +246,8 @@ fn main() -> Result<()> {
     }
     drop_privileges()?;
 
-    let hypr = Hypr::new()?;
-    let mon = hypr.edge_monitor(edge).context("reading monitors from Hyprland")?;
+    let comp = Compositor::new()?;
+    let mon = comp.edge_monitor(edge).context("reading monitors from compositor")?;
     let overlay = overlay::spawn(edge, mon.name.clone());
 
     let mut fds = [0; 2];
@@ -230,8 +262,8 @@ fn main() -> Result<()> {
     }
     std::panic::set_hook(Box::new(|info| {
         eprintln!("{info}");
-        if let Ok(h) = Hypr::new() {
-            h.set_cursor_hidden(false);
+        if let Ok(c) = Compositor::new() {
+            c.set_cursor_hidden(false, None);
         }
     }));
 
@@ -270,7 +302,7 @@ fn main() -> Result<()> {
     let now = Instant::now();
     let mut app = App {
         devices,
-        hypr,
+        comp,
         mon,
         mon_checked: now,
         edge,
@@ -296,7 +328,7 @@ fn main() -> Result<()> {
     };
     let result = app.run(fds[0]);
     app.grab(false);
-    app.hypr.set_cursor_hidden(false);
+    app.comp.set_cursor_hidden(false, Some(&app.overlay));
     phone.close();
     result
 }
@@ -312,8 +344,8 @@ fn where_(side: Edge) -> &'static str {
 
 /// Plays the laptop's film without devices or a phone: push, break through, come back.
 fn demo(edge: Edge) -> Result<()> {
-    let hypr = Hypr::new()?;
-    let mon = hypr.edge_monitor(edge)?;
+    let comp = Compositor::new()?;
+    let mon = comp.edge_monitor(edge)?;
     let overlay = overlay::spawn(edge, mon.name.clone());
     let y = (mon.length(edge) / 2.0) as f32;
     std::thread::sleep(Duration::from_millis(500));
@@ -510,12 +542,12 @@ impl App {
         let now = Instant::now();
         if now - self.mon_checked > Duration::from_secs(3) {
             self.mon_checked = now;
-            if let Ok(m) = self.hypr.edge_monitor(self.edge) {
+            if let Ok(m) = self.comp.edge_monitor(self.edge) {
                 self.mon = m;
             }
         }
         if now - self.cursor.0 > Duration::from_millis(4)
-            && let Ok(p) = self.hypr.cursor()
+            && let Ok(p) = self.comp.cursor()
         {
             self.cursor = (now, p);
         }
@@ -614,7 +646,7 @@ impl App {
         self.placing = None;
         self.pressure = 0.0;
         self.shown = 0.0;
-        if let Ok(m) = self.hypr.edge_monitor(side) {
+        if let Ok(m) = self.comp.edge_monitor(side) {
             self.mon = m;
         }
         let _ = self.overlay.send(overlay::Msg::Retarget {
@@ -682,7 +714,7 @@ impl App {
         self.pressure = 0.0;
         self.shown = 0.0;
         self.grab(true);
-        self.hypr.set_cursor_hidden(true);
+        self.comp.set_cursor_hidden(true, Some(&self.overlay));
         if through_edge {
             let _ = self.overlay.send(overlay::Msg::Burst { y: self.push_y as f32 });
             let target = (self.push_y / self.mon.length(self.edge)).clamp(0.0, 1.0) * self.phone_length();
@@ -725,15 +757,15 @@ impl App {
             self.phone.touch(r);
         }
         self.grab(false);
+        self.comp.set_cursor_hidden(false, Some(&self.overlay));
         if through_edge {
             let m = &self.mon;
             let along = (self.push_y / self.phone_length()).clamp(0.0, 1.0) * (m.length(self.edge) - 1.0);
             let (x, y) = m.just_inside(self.edge, along);
-            self.hypr.move_cursor(x, y);
+            self.comp.move_cursor(x, y, &self.overlay);
             let _ = self.overlay.send(overlay::Msg::Arrive { y: along as f32 });
             self.cooldown = Instant::now() + COOLDOWN;
         }
-        self.hypr.set_cursor_hidden(false);
         self.pressure = 0.0;
         self.shown = 0.0;
         println!("input → computer");

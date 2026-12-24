@@ -5,7 +5,7 @@
 //!
 //! The phone draws the same film (android/…/Gecis.kt); keep the two in step.
 
-use crate::hypr::Edge;
+use crate::compositor::Edge;
 
 /// How far into the screen the film itself can reach, px (the shockwave goes further).
 const FILM_REACH: usize = 220;

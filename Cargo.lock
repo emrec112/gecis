@@ -143,6 +143,7 @@ dependencies = [
  "serde_json",
  "smithay-client-toolkit",
  "wayland-client",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

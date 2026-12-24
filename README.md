@@ -34,7 +34,7 @@ the pointer.
 
 | | |
 |---|---|
-| Laptop | Linux with [Hyprland](https://hypr.land) (cursor position, hiding and warping go through its IPC), Rust 1.88+, `adb` |
+| Laptop | Linux with [Hyprland](https://hypr.land) or [Niri](https://github.com/YaLTeR/niri) (with `CursorPosition` IPC; cursor hiding and warping use Wayland layer-shell + `zwlr_virtual_pointer_v1`), Rust 1.88+, `adb` |
 | Phone | Android 11+ reachable over adb (USB, wireless debugging, or `adb tcpip` over e.g. Tailscale) |
 
 ## Install
@@ -72,7 +72,7 @@ gecis --demo                       # just play the laptop's film: no sudo, no ph
 - `Ctrl+C` quits.
 
 Reading keyboards needs root (or the `input` group). Under `sudo`, gecis opens the input devices and then drops back
-to the invoking user, so Wayland, Hyprland and adb all run as you. While input is on the phone, the laptop's
+to the invoking user, so Wayland, Hyprland/Niri and adb all run as you. While input is on the phone, the laptop's
 keyboards and touchpad are grabbed, so nothing reaches the desktop.
 
 Without a serial, gecis prefers an `ip:port` entry of `adb devices` (it can reconnect those itself), else the first.
@@ -139,10 +139,12 @@ The look is in `src/membrane.rs`; `Gecis.kt` draws the same film, so keep the tw
 src/
   main.rs       state machine: devices, pressure, crossing, placement
   phone.rs      adb: the hid stream and the app's control socket, reconnects and pings
+  compositor.rs compositor abstraction (Hyprland and Niri)
+  hypr.rs       Hyprland IPC, monitors, cursor hide and warp
+  niri.rs       Niri IPC (`Outputs`, `CursorPosition`) and output bounds
   input.rs      evdev: finding devices, following touchpads and mice
   hid.rs        HID descriptors and key tables
-  hypr.rs       Hyprland IPC, edges and monitors
-  overlay.rs    the layer-shell surface
+  overlay.rs    the layer-shell surface (and Niri cursor hide/warp)
   membrane.rs   the film: a damped spring, rendered in software
 android/        the Gecis app (no dependencies beyond the Android framework)
 ```

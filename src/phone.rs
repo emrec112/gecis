@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::compositor::Edge;
 use crate::hid::{self, CONTACTS, KEYBOARD, MEDIA, MOUSE, TOUCHPAD};
-use crate::hypr::Edge;
 
 /// The phone's touchpad driver sets the device's input mode at setup and waits for an answer before it takes touches;
 /// the `hid` tool can't answer cleanly, so the request times out: the touchpad works this long after registering.
