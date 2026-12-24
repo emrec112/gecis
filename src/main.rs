@@ -57,7 +57,9 @@ const COOLDOWN: Duration = Duration::from_millis(400);
 /// after crossing would otherwise be a tap, i.e. a click.
 const CARRY_MM: f64 = 4.0;
 /// How long to wait for the phone to report its pointer on the edge, per placement try.
-const PLACE_WAIT: Duration = Duration::from_millis(500);
+const PLACE_WAIT: Duration = Duration::from_millis(220);
+/// Minimum time for the phone's `hid` 90 ms corner→step placement before user input can take over.
+const PLACE_SETTLE: Duration = Duration::from_millis(120);
 /// Phone px per mouse count for an unaccelerated report until measured (2.04 at the default pointer speed).
 const PLACE_GAIN: f64 = 2.04;
 const TOGGLE: KeyCode = KeyCode::KEY_RIGHTCTRL; // tapped alone: switch outright
@@ -178,6 +180,7 @@ fn drop_privileges() -> Result<()> {
 struct Placing {
     target: f64,
     dy: i32,
+    started: Instant,
     deadline: Instant,
     tries: u32,
 }
@@ -436,8 +439,13 @@ impl App {
                 }
                 Kind::Mouse(m) => {
                     if let Some(((buttons, dx, dy, wheel, pan), frame)) = m.event(ty, code, value) {
-                        if self.on_phone && self.placing.is_none() {
-                            self.phone.mouse(Some(buttons), dx, dy, wheel, pan);
+                        if self.on_phone {
+                            if buttons != 0 || dx != 0 || dy != 0 || wheel != 0 || pan != 0 {
+                                self.finish_placing_if_settled();
+                            }
+                            if self.placing.is_none() {
+                                self.phone.mouse(Some(buttons), dx, dy, wheel, pan);
+                            }
                         }
                         self.motion(frame.dx_mm, frame.dy_mm);
                     }
@@ -470,7 +478,7 @@ impl App {
     }
 
     fn touch(&mut self, i: usize, t: &Touchpad, report: Vec<u8>) {
-        if !self.on_phone || self.placing.is_some() {
+        if !self.on_phone {
             return;
         }
         if let Some(k) = self.carry.iter().position(|(d, _)| *d == i) {
@@ -490,7 +498,20 @@ impl App {
             }
             self.carry.remove(k);
         }
+        self.finish_placing_if_settled();
+        if self.placing.is_some() {
+            return;
+        }
         self.phone.touch(report);
+    }
+
+    fn finish_placing_if_settled(&mut self) {
+        if let Some(p) = &self.placing
+            && p.started.elapsed() >= PLACE_SETTLE
+        {
+            self.placing = None;
+            self.arm();
+        }
     }
 
     /// Movement (mm, + = right / down) of a lone finger or the mouse: pushing into, or easing off, the screen's edge.
@@ -667,11 +688,13 @@ impl App {
 
     /// Starts a placement try: corner, then one move along the edge.
     fn place_try(&mut self, target: f64, tries: u32) {
+        let now = Instant::now();
         let dy = (target / self.gain).round().clamp(0.0, 30000.0) as i32;
         self.placing = Some(Placing {
             target,
             dy,
-            deadline: Instant::now() + PLACE_WAIT,
+            started: now,
+            deadline: now + PLACE_WAIT,
             tries,
         });
         self.phone.place(self.edge.opposite(), dy);
@@ -745,6 +768,7 @@ impl App {
         self.carry.clear();
         self.phone.control(json!({"t": "active", "on": false}));
         self.phone.release_keys();
+        self.phone.set_keyboard(false);
         let releases: Vec<Vec<u8>> = self
             .devices
             .iter_mut()

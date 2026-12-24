@@ -26,6 +26,8 @@ use crate::hid::{self, CONTACTS, KEYBOARD, MEDIA, MOUSE, TOUCHPAD};
 /// The phone's touchpad driver sets the device's input mode at setup and waits for an answer before it takes touches;
 /// the `hid` tool can't answer cleanly, so the request times out: the touchpad works this long after registering.
 pub const TOUCHPAD_SETUP: Duration = Duration::from_millis(6500);
+const KB_SETTLE_WARM_MS: u64 = 150;
+const KB_SETTLE_COLD_MS: u64 = 450;
 const RETRY: Duration = Duration::from_secs(2);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const PROBE: Duration = Duration::from_secs(4); // a round trip slower than this counts as a stalled connection
@@ -85,6 +87,14 @@ struct Stream {
     epoch: u64,
     child: Child,
     stdin: ChildStdin,
+    born: Instant,
+}
+
+#[derive(Default)]
+struct KbState {
+    active: Option<Stream>,
+    warm: Option<Stream>,
+    warming: bool,
 }
 
 #[derive(Default)]
@@ -101,11 +111,16 @@ pub struct Phone {
     touchpad: Option<Vec<u8>>,
     side: Edge, // where the phone is until it says otherwise
     stream: Mutex<Option<Stream>>,
+    /// Virtual keyboard HID device lives on its own `hid` stream only while typing on the phone,
+    /// so Android keeps showing its on-screen keyboard whenever the pointer is back on the laptop.
+    /// `warm` holds a pre-spawned `adb shell hid -` process so activation avoids adb startup latency.
+    kb: Mutex<KbState>,
     control: Mutex<Option<(TcpStream, u16)>>,
     answering: AtomicBool, // the Gecis app on `control` is talking
     heard: Mutex<Instant>, // when it last did
     keys: Mutex<Keys>,
     epoch: AtomicU64,
+    kb_epoch: AtomicU64,
     up: AtomicBool,
     lost: (Mutex<bool>, Condvar),
     stopping: AtomicBool,
@@ -129,11 +144,13 @@ impl Phone {
             touchpad,
             side,
             stream: Mutex::new(None),
+            kb: Mutex::new(KbState::default()),
             control: Mutex::new(None),
             answering: AtomicBool::new(false),
             heard: Mutex::new(Instant::now()),
             keys: Mutex::new(Keys::default()),
             epoch: AtomicU64::new(0),
+            kb_epoch: AtomicU64::new(0),
             up: AtomicBool::new(false),
             lost: (Mutex::new(false), Condvar::new()),
             stopping: AtomicBool::new(false),
@@ -225,20 +242,18 @@ impl Phone {
         self.adb(&["shell", "echo", "ok"], PROBE).trim() == "ok"
     }
 
-    fn open(self: &Arc<Self>) {
+    fn spawn_hid(&self) -> Option<(Child, ChildStdin, std::process::ChildStdout)> {
         let mut cmd = Command::new("adb");
         if let Some(s) = self.serial() {
             cmd.args(["-s", &s]);
         }
-        let Ok(mut child) = cmd
+        let mut child = cmd
             .args(["shell", "hid", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-        else {
-            return;
-        };
+            .ok()?;
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         // Never block on the phone: a write that doesn't fit the pipe means adb stopped moving data, and blocking
@@ -247,8 +262,45 @@ impl Phone {
             let fd = stdin.as_raw_fd();
             libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK);
         }
+        Some((child, stdin, stdout))
+    }
+
+    fn dev_reg(name: &str, pid: u16, descriptor: Value) -> Value {
+        json!({"command": "register", "name": name, "vid": 0x18D1, "pid": pid, "bus": "usb", "descriptor": descriptor})
+    }
+
+    fn write_cmd(stdin: &ChildStdin, device: u8, mut cmd: Value) -> bool {
+        cmd["id"] = json!(device);
+        let mut data = serde_json::to_vec(&cmd).unwrap();
+        data.push(b'\n');
+        let n = unsafe { libc::write(stdin.as_raw_fd(), data.as_ptr().cast(), data.len()) };
+        n == data.len() as isize
+    }
+
+    fn reap(mut s: Stream, wait: Duration) {
+        drop(s.stdin);
+        let start = Instant::now();
+        while start.elapsed() < wait {
+            if let Ok(Some(_)) = s.child.try_wait() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+    }
+
+    fn open(self: &Arc<Self>) {
+        let Some((child, stdin, stdout)) = self.spawn_hid() else {
+            return;
+        };
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.stream.lock().unwrap() = Some(Stream { epoch, child, stdin });
+        *self.stream.lock().unwrap() = Some(Stream {
+            epoch,
+            child,
+            stdin,
+            born: Instant::now(),
+        });
         *self.keys.lock().unwrap() = Keys::default();
         // the tool reports the touchpad driver's SET_REPORT on stdout; keep the pipe drained (see TOUCHPAD_SETUP)
         let p = self.clone();
@@ -258,21 +310,16 @@ impl Phone {
             while matches!(std::io::Read::read(&mut r, &mut buf), Ok(n) if n > 0) {}
             p.lose(epoch);
         });
-        let dev = |name: &str, pid: u16, descriptor: Value| json!({"command": "register", "name": name, "vid": 0x18D1, "pid": pid, "bus": "usb", "descriptor": descriptor});
-        self.send(
-            KEYBOARD,
-            dev("Computer keyboard (gecis)", 0x4EF0, json!(hid::KEYBOARD_DESCRIPTOR)),
-        );
         self.send(
             MEDIA,
-            dev("Computer media keys (gecis)", 0x4EF1, json!(hid::media_descriptor())),
+            Self::dev_reg("Computer media keys (gecis)", 0x4EF1, json!(hid::media_descriptor())),
         );
         self.send(
             MOUSE,
-            dev("Computer mouse (gecis)", 0x4EF2, json!(hid::MOUSE_DESCRIPTOR)),
+            Self::dev_reg("Computer mouse (gecis)", 0x4EF2, json!(hid::MOUSE_DESCRIPTOR)),
         );
         if let Some(desc) = &self.touchpad {
-            let mut reg = dev("Computer touchpad (gecis)", 0x4EF3, json!(desc));
+            let mut reg = Self::dev_reg("Computer touchpad (gecis)", 0x4EF3, json!(desc));
             // feature 2: up to CONTACTS contacts, pad type 0; feature 3: input mode (touchpad)
             reg["feature_reports"] = json!([{"id": 2, "data": [2, CONTACTS]}, {"id": 3, "data": [3, 3]}]);
             self.send(TOUCHPAD, reg);
@@ -281,6 +328,7 @@ impl Phone {
             return; // died while registering
         }
         self.up.store(true, Ordering::SeqCst);
+        self.warm_keyboard();
         let ready = if self.touchpad.is_some() {
             format!(", touchpad ready in ~{:.0}s", TOUCHPAD_SETUP.as_secs_f32())
         } else {
@@ -294,6 +342,125 @@ impl Phone {
         self.connect_control();
     }
 
+    fn spawn_kb_stream(self: &Arc<Self>) -> Option<Stream> {
+        let (child, stdin, stdout) = self.spawn_hid()?;
+        let epoch = self.kb_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let p = self.clone();
+        thread::spawn(move || {
+            let mut r = stdout;
+            let mut buf = [0u8; 1024];
+            while matches!(std::io::Read::read(&mut r, &mut buf), Ok(n) if n > 0) {}
+            let expired = {
+                let mut kb = p.kb.lock().unwrap();
+                if kb.active.as_ref().map(|s| s.epoch) == Some(epoch) {
+                    kb.active.take()
+                } else if kb.warm.as_ref().map(|s| s.epoch) == Some(epoch) {
+                    kb.warm.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = expired {
+                Self::reap(s, Duration::from_millis(500));
+            }
+        });
+        Some(Stream {
+            epoch,
+            child,
+            stdin,
+            born: Instant::now(),
+        })
+    }
+
+    /// Pre-spawns an idle `adb shell hid -` process in the background so typing on the phone
+    /// doesn't pay adb startup latency when the virtual keyboard is registered.
+    fn warm_keyboard(self: &Arc<Self>) {
+        if !self.is_up() || self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        {
+            let mut kb = self.kb.lock().unwrap();
+            if kb.warm.is_some() || kb.warming {
+                return;
+            }
+            kb.warming = true;
+        }
+        let p = self.clone();
+        thread::spawn(move || {
+            let stream = if p.is_up() && !p.stopping.load(Ordering::SeqCst) {
+                p.spawn_kb_stream()
+            } else {
+                None
+            };
+            let extra = {
+                let mut kb = p.kb.lock().unwrap();
+                kb.warming = false;
+                match stream {
+                    Some(s) if p.is_up() && !p.stopping.load(Ordering::SeqCst) && kb.warm.is_none() => {
+                        kb.warm = Some(s);
+                        None
+                    }
+                    other => other,
+                }
+            };
+            if let Some(s) = extra {
+                Self::reap(s, Duration::from_millis(500));
+            }
+        });
+    }
+
+    /// Registers or unregisters the virtual keyboard so Android's soft keyboard works while on the laptop.
+    pub fn set_keyboard(self: &Arc<Self>, on: bool) {
+        if !on {
+            let prev = self.kb.lock().unwrap().active.take();
+            if let Some(s) = prev {
+                thread::spawn(move || Self::reap(s, Duration::from_millis(500)));
+            }
+            self.warm_keyboard();
+            return;
+        }
+        if !self.is_up() || self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut kb = self.kb.lock().unwrap();
+        if kb.active.is_some() {
+            return;
+        }
+        let stream = if let Some(s) = kb.warm.take() {
+            s
+        } else {
+            drop(kb);
+            let Some(s) = self.spawn_kb_stream() else {
+                return;
+            };
+            kb = self.kb.lock().unwrap();
+            if kb.active.is_some() {
+                drop(kb);
+                thread::spawn(move || Self::reap(s, Duration::from_millis(500)));
+                return;
+            }
+            s
+        };
+        let age_ms = stream.born.elapsed().as_millis() as u64;
+        let settle_ms = KB_SETTLE_COLD_MS.saturating_sub(age_ms).max(KB_SETTLE_WARM_MS);
+        let ok = Self::write_cmd(
+            &stream.stdin,
+            KEYBOARD,
+            Self::dev_reg("Computer keyboard (gecis)", 0x4EF0, json!(hid::KEYBOARD_DESCRIPTOR)),
+        ) && Self::write_cmd(
+            &stream.stdin,
+            KEYBOARD,
+            json!({"command": "delay", "duration": settle_ms}),
+        );
+        if !ok {
+            drop(kb);
+            thread::spawn(move || Self::reap(stream, Duration::from_millis(500)));
+            self.warm_keyboard();
+            return;
+        }
+        kb.active = Some(stream);
+    }
+
     fn lose(&self, epoch: u64) {
         let stream = {
             let mut s = self.stream.lock().unwrap();
@@ -303,6 +470,13 @@ impl Phone {
             s.take()
         };
         self.up.store(false, Ordering::SeqCst);
+        let (active, warm) = {
+            let mut kb = self.kb.lock().unwrap();
+            (kb.active.take(), kb.warm.take())
+        };
+        for s in [active, warm].into_iter().flatten() {
+            thread::spawn(move || Self::reap(s, Duration::from_millis(500)));
+        }
         if let Some(mut s) = stream {
             let _ = s.child.kill(); // the phone's `hid` goes with it, and its devices with that
             let _ = s.child.wait();
@@ -317,20 +491,26 @@ impl Phone {
         cv.notify_all();
     }
 
-    fn send(&self, device: u8, mut cmd: Value) {
-        cmd["id"] = json!(device);
-        let mut data = serde_json::to_vec(&cmd).unwrap();
-        data.push(b'\n');
+    fn send(&self, device: u8, cmd: Value) {
         let epoch = {
-            let mut s = self.stream.lock().unwrap();
-            let Some(stream) = s.as_mut() else { return };
-            let n = unsafe { libc::write(stream.stdin.as_raw_fd(), data.as_ptr().cast(), data.len()) };
-            if n == data.len() as isize {
+            let s = self.stream.lock().unwrap();
+            let Some(stream) = s.as_ref() else { return };
+            if Self::write_cmd(&stream.stdin, device, cmd) {
                 return;
             }
             stream.epoch
         };
         self.lose(epoch);
+    }
+
+    fn send_kb(&self, device: u8, cmd: Value) {
+        let mut kb = self.kb.lock().unwrap();
+        let Some(stream) = kb.active.as_ref() else { return };
+        if !Self::write_cmd(&stream.stdin, device, cmd)
+            && let Some(s) = kb.active.take()
+        {
+            thread::spawn(move || Self::reap(s, Duration::from_millis(500)));
+        }
     }
 
     // ───── the Gecis app's socket ─────
@@ -442,7 +622,7 @@ impl Phone {
 
     // ───── input ─────
 
-    pub fn key(&self, code: u16, down: bool) {
+    pub fn key(self: &Arc<Self>, code: u16, down: bool) {
         let mut k = self.keys.lock().unwrap();
         if let Some(bit) = hid::consumer_bit(code) {
             k.media = if down { k.media | bit } else { k.media & !bit };
@@ -466,7 +646,10 @@ impl Phone {
         report.extend(k.keys.iter().take(6));
         report.resize(8, 0);
         drop(k);
-        self.send(KEYBOARD, json!({"command": "report", "report": report}));
+        if down {
+            self.set_keyboard(true);
+        }
+        self.send_kb(KEYBOARD, json!({"command": "report", "report": report}));
     }
 
     pub fn touch(&self, report: Vec<u8>) {
@@ -504,7 +687,7 @@ impl Phone {
 
     pub fn release_keys(&self) {
         *self.keys.lock().unwrap() = Keys::default();
-        self.send(
+        self.send_kb(
             KEYBOARD,
             json!({"command": "report", "report": [0, 0, 0, 0, 0, 0, 0, 0]}),
         );
@@ -515,20 +698,20 @@ impl Phone {
         );
     }
 
-    pub fn close(&self) {
-        self.release_keys();
+    pub fn close(self: &Arc<Self>) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.release_keys();
+        self.set_keyboard(false);
         self.drop_control();
-        if let Some(mut s) = self.stream.lock().unwrap().take() {
-            drop(s.stdin);
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(3) {
-                if let Ok(Some(_)) = s.child.try_wait() {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            let _ = s.child.kill();
+        let (active, warm) = {
+            let mut kb = self.kb.lock().unwrap();
+            (kb.active.take(), kb.warm.take())
+        };
+        for s in [active, warm].into_iter().flatten() {
+            Self::reap(s, Duration::from_millis(500));
+        }
+        if let Some(s) = self.stream.lock().unwrap().take() {
+            Self::reap(s, Duration::from_secs(3));
         }
         let (lock, cv) = &self.lost;
         *lock.lock().unwrap() = true;
