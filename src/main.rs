@@ -738,6 +738,7 @@ impl App {
         self.shown = 0.0;
         self.grab(true);
         self.comp.set_cursor_hidden(true, Some(&self.overlay));
+        self.phone.send_clipboard();
         if through_edge {
             let _ = self.overlay.send(overlay::Msg::Burst { y: self.push_y as f32 });
             let target = (self.push_y / self.mon.length(self.edge)).clamp(0.0, 1.0) * self.phone_length();

@@ -32,6 +32,7 @@ const RETRY: Duration = Duration::from_secs(2);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const PROBE: Duration = Duration::from_secs(4); // a round trip slower than this counts as a stalled connection
 const PING: Duration = Duration::from_secs(1); // the Gecis app is pinged this often…
+const CLIP_MAX: usize = 32 * 1024; // bytes of clipboard text sent to the phone
 const SILENT: Duration = Duration::from_millis(3500); // …and counts as gone after this long without a word
 
 pub enum Event {
@@ -119,6 +120,7 @@ pub struct Phone {
     answering: AtomicBool, // the Gecis app on `control` is talking
     heard: Mutex<Instant>, // when it last did
     keys: Mutex<Keys>,
+    clip: Mutex<String>, // the clipboard text the phone last got
     epoch: AtomicU64,
     kb_epoch: AtomicU64,
     up: AtomicBool,
@@ -149,6 +151,7 @@ impl Phone {
             answering: AtomicBool::new(false),
             heard: Mutex::new(Instant::now()),
             keys: Mutex::new(Keys::default()),
+            clip: Mutex::new(String::new()),
             epoch: AtomicU64::new(0),
             kb_epoch: AtomicU64::new(0),
             up: AtomicBool::new(false),
@@ -618,6 +621,26 @@ impl Phone {
                 let _ = s.shutdown(std::net::Shutdown::Both); // the reader notices and cleans up
             }
         }
+    }
+
+    /// The computer's clipboard text, for pasting on the phone: sent as input goes over, when it changed.
+    pub fn send_clipboard(self: &Arc<Self>) {
+        let p = self.clone();
+        thread::spawn(move || {
+            // nothing for an empty clipboard, an image, or one too long for the link to carry in good time
+            let text = run(
+                Command::new("wl-paste").args(["--no-newline", "--type", "text"]),
+                Duration::from_secs(1),
+            );
+            if text.is_empty() || text.len() > CLIP_MAX || !p.has_control() {
+                return;
+            }
+            let mut last = p.clip.lock().unwrap();
+            if *last != text {
+                p.control(json!({"t": "clip", "text": text}));
+                *last = text;
+            }
+        });
     }
 
     // ───── input ─────

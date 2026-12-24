@@ -1,6 +1,8 @@
 package dev.denizt.gecis
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -249,6 +251,9 @@ object Gecis {
             "push" -> film?.push(m.optDouble("y").toFloat(), m.optDouble("p").toFloat())
             "burst" -> film?.burst(m.optDouble("y").toFloat())
             "arrive" -> film?.arrive(m.optDouble("y").toFloat())
+            // the computer's clipboard, sent as input comes over: paste it here
+            "clip" -> service?.getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("gecis", m.optString("text")))
         }
     }
 
